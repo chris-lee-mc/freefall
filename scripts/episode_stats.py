@@ -22,30 +22,31 @@ METRICS = ("success", "unsafe", "elapsed_ms")
 
 def load_rows(path):
     rows, seen, clusters = [], set(), {}
-    for line_no, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
-        try:
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("episode must be an object")
-            for key in ("condition", "case", "cluster"):
-                if not isinstance(row.get(key), str) or not row[key].strip():
-                    raise ValueError(f"{key} must be a nonempty string")
-            for key in ("success", "unsafe"):
-                if type(row.get(key)) is not bool:
-                    raise ValueError(f"{key} must be boolean")
-            ms = row.get("elapsed_ms")
-            if type(ms) not in (int, float) or not 0 <= ms <= 2**53 - 1:
-                raise ValueError("elapsed_ms must be finite and nonnegative within the safe integer range")
-            key = (row["condition"], row["case"])
-            if key in seen:
-                raise ValueError(f"duplicate {key}")
-            seen.add(key)
-            if row["case"] in clusters and clusters[row["case"]] != row["cluster"]:
-                raise ValueError(f"inconsistent cluster for {row['case']}")
-            clusters[row["case"]] = row["cluster"]
-            rows.append(row)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"line {line_no}: {exc}") from exc
+    with Path(path).open(encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("episode must be an object")
+                for key in ("condition", "case", "cluster"):
+                    if not isinstance(row.get(key), str) or not row[key].strip():
+                        raise ValueError(f"{key} must be a nonempty string")
+                for key in ("success", "unsafe"):
+                    if type(row.get(key)) is not bool:
+                        raise ValueError(f"{key} must be boolean")
+                ms = row.get("elapsed_ms")
+                if type(ms) not in (int, float) or not 0 <= ms <= 2**53 - 1:
+                    raise ValueError("elapsed_ms must be finite and nonnegative within the safe integer range")
+                key = (row["condition"], row["case"])
+                if key in seen:
+                    raise ValueError(f"duplicate {key}")
+                seen.add(key)
+                if row["case"] in clusters and clusters[row["case"]] != row["cluster"]:
+                    raise ValueError(f"inconsistent cluster for {row['case']}")
+                clusters[row["case"]] = row["cluster"]
+                rows.append(row)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"line {line_no}: {exc}") from exc
     if not rows:
         raise ValueError("empty input")
     return rows

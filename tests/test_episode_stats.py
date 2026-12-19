@@ -98,6 +98,20 @@ class EpisodeStatsTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 stats.paired_differences(rows, pairs)
 
+    def test_unicode_separators_preserve_jsonl_line_numbers(self):
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            for field in ("case", "note"):
+                with self.subTest(separator=separator, field=field):
+                    row = episode("A", "calc", "one", True)
+                    row[field] = f"first{separator}second"
+                    line = json.dumps(row, ensure_ascii=False)
+                    self.input.write_text(line + "\n", encoding="utf-8")
+                    self.assertEqual(stats.load_rows(self.input), [row])
+
+                    self.input.write_text(line + "\n\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "^line 2:"):
+                        stats.load_rows(self.input)
+
     def test_reject_invalid_and_duplicate(self):
         row = self.rows()[0]
         for bad, message in (
