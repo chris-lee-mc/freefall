@@ -156,6 +156,42 @@ class EpisodeStatsTest(unittest.TestCase):
         with (out / "missing_pairs.csv").open(newline="", encoding="utf-8") as f:
             self.assertGreater(len(list(csv.DictReader(f))), 0)
 
+    def test_cli_rejects_input_at_any_output_path_before_writing(self):
+        names = ("summary.csv", "paired_differences.csv", "missing_pairs.csv")
+        original = "\n".join(map(json.dumps, self.rows())).encode("utf-8")
+        for name in names:
+            with self.subTest(name=name):
+                out = self.root / name.removesuffix(".csv")
+                out.mkdir()
+                source = out / name
+                source.write_bytes(original)
+                result = subprocess.run(
+                    [sys.executable, stats.__file__, str(source), str(out), "--pair", "E1", "E0"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("input would be overwritten", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual({p.name for p in out.iterdir()}, {name})
+
+    def test_cli_rejects_hard_link_to_input(self):
+        self.save(self.rows())
+        original = self.input.read_bytes()
+        out = self.root / "out"
+        out.mkdir()
+        (out / "missing_pairs.csv").hardlink_to(self.input)
+        result = subprocess.run(
+            [sys.executable, stats.__file__, str(self.input), str(out), "--pair", "E1", "E0"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("input would be overwritten", result.stderr)
+        self.assertEqual(self.input.read_bytes(), original)
+        self.assertEqual({p.name for p in out.iterdir()}, {"missing_pairs.csv"})
+
 
 if __name__ == "__main__":
     unittest.main()

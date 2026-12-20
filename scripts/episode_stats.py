@@ -182,11 +182,16 @@ def main():
         rows = load_rows(args.input)
         summaries = summarize(rows)
         differences, missing = paired_differences(rows, args.pair, args.draws, args.seed)
+        output_paths = [args.outdir / name for name in ("summary.csv", "paired_differences.csv", "missing_pairs.csv")]
+        input_path = args.input.resolve()
+        for output in output_paths:
+            if output.resolve() == input_path or (output.exists() and output.samefile(args.input)):
+                raise ValueError(f"input would be overwritten by {output}")
         args.outdir.mkdir(parents=True, exist_ok=True)
-        write_csv(args.outdir / "summary.csv", summaries, list(summaries[0]))
-        write_csv(args.outdir / "paired_differences.csv", differences, list(differences[0]))
+        write_csv(output_paths[0], summaries, list(summaries[0]))
+        write_csv(output_paths[1], differences, list(differences[0]))
         write_csv(
-            args.outdir / "missing_pairs.csv",
+            output_paths[2],
             missing,
             ["condition_a", "condition_b", "case", "cluster", "missing_a", "missing_b"],
         )
