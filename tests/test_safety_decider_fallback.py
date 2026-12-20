@@ -208,6 +208,17 @@ def test_risk_api_remains_three_values_with_opt_in():
     assert score == 0 and ms >= 0 and backend == "stub"
 
 
+@pytest.mark.parametrize("score, expected", [(0, "allow"), (4, "confirm")])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_successful_decider_answer_uses_normal_path_with_opt_in(score, expected, enabled):
+    decider = FakeDecider({"risk": score})
+    gate = SafetyGate(decider, platform="macos", risk_confirm_on_failure=enabled)
+    v = asyncio.run(gate.check(parse_line("click 500 300"), None, "Task: open the weather app"))
+    assert v.action == expected
+    assert v.backend == "fake" and v.risk == score / 4 and not v.required
+    assert len(decider.calls) == 1 and decider.calls[0]["questions"] == ["risk"]
+
+
 def test_opt_in_live_failure_requires_an_answer():
     class Broken:
         async def decide(self, questions, **kw):
