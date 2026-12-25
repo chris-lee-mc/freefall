@@ -4,10 +4,11 @@ import asyncio
 
 import pytest
 
-from freefall.capture.ring import META_GRACE_S
+from freefall.capture.ring import META_GRACE_S, FrameRing
 from freefall.server.session import HEADER
+from freefall.types import Frame
 from test_protocol_spec import jpeg
-from test_routine_steps import BUTTON
+from test_routine_steps import BUTTON, search
 from test_routines import app
 
 
@@ -23,9 +24,9 @@ async def frame(client, number, *, captured=None, client_ts=0.75):
     return seq
 
 
-async def begin(client):
-    client.session.cfg.app_response_timeout_s = 0.3
-    await client.register()
+async def begin(client, *, plan=None, timeout=0.3):
+    client.session.cfg.app_response_timeout_s = timeout
+    await client.register(plan)
     client.reply = None
     await client.receive("input.text.append", text="run weekly report")
     await asyncio.wait_for(client.blocked.wait(), 2)
@@ -54,7 +55,7 @@ def test_late_preinput_frame_cannot_select_the_next_control(tmp_path, monkeypatc
     async def run():
         async with app(tmp_path, monkeypatch, mode="background") as client:
             await client.receive("media.frame.meta", seq=1, display=7, captured=0.05)
-            await begin(client)
+            await begin(client, timeout=1)
             await acknowledge(client)
             # The JPEG's envelope was stamped after the input. Only the
             # capture timestamp says this Search control is from before it.
@@ -165,5 +166,99 @@ def test_late_metadata_can_invalidate_a_legacy_fallback_during_the_table_wait(
             await acknowledge(client)
             await frame(client, 7)
             await finish(client, "stopped")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["split", "legacy", "late-stale", "newer-table"])
+def test_replacement_gets_time_to_supply_its_own_metadata(tmp_path, monkeypatch, mode):
+    async def run():
+        async with app(tmp_path, monkeypatch, mode="background") as client:
+            store = client.session.elements
+            original = store.wait_for
+            replaced = asyncio.Event()
+
+            async def wait_for(seq, *args):
+                if seq == 2:
+                    await frame(client, 8)
+                    replaced.set()
+                return await original(seq, *args)
+
+            monkeypatch.setattr(store, "wait_for", wait_for)
+            await begin(client, timeout=1 if mode != "late-stale" else 0.3)
+            await acknowledge(client)
+            await frame(client, 7, captured=None if mode in ("legacy", "late-stale") else 0.6)
+            await asyncio.wait_for(replaced.wait(), 2)
+            if mode == "newer-table":
+                await frame(client, 9, captured=0.7)
+                await finish(client, "done", 9)
+            elif mode == "late-stale":
+                await client.receive("media.frame.meta", seq=3, display=7, captured=0.4)
+                await finish(client, "stopped")
+            else:
+                if mode == "split":
+                    await client.receive("media.frame.meta", seq=3, display=7, captured=0.7)
+                await finish(client, "done", 8)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", [None, True, "0.6", float("nan"), float("inf")])
+def test_invalid_capture_does_not_skip_split_metadata(invalid):
+    async def run():
+        ring = FrameRing()
+        ring.push(Frame(b"", 1, 1, 0.1, meta={"meta_received": True}))
+        candidate = ring.push(Frame(b"", 1, 1, 0.7, meta={"captured": invalid}))
+        assert await ring.wait_next_after(1, 0.5, 0, 0.5) is None
+        candidate.meta["captured"] = 0.6
+        assert await ring.wait_next_after(1, 0.5, 0, 0.5) is candidate
+
+    asyncio.run(run())
+
+
+def test_stale_frame_cannot_start_a_planner_step(tmp_path, monkeypatch):
+    async def run():
+        # app fails if replay constructs a planner.
+        async with app(tmp_path, monkeypatch, mode="background") as client:
+            plan = search().candidate("done").payload()
+            plan["steps"][1] = {"action": "plan"}
+            await begin(client, plan=plan)
+            await acknowledge(client)
+            await frame(client, 7, captured=0.4)
+            await finish(client, "stopped")
+
+    asyncio.run(run())
+
+
+def test_without_a_client_input_clock_only_receipt_order_is_available():
+    async def run():
+        ring = FrameRing()
+        ring.push(Frame(b"", 1, 1, 0.4))
+        assert await ring.wait_next_after(0, 0.5, 0, None) is None
+        received = ring.push(Frame(b"", 1, 1, 0.6))
+        assert await ring.wait_next_after(0, 0.5, 0, None) is received
+
+    asyncio.run(run())
+
+
+def test_a_fast_jpeg_stream_cannot_restart_grace_forever(monkeypatch):
+    async def run():
+        ring = FrameRing()
+        ring.push(Frame(b"", 1, 1, 0.6))
+        replacement = Frame(b"", 1, 1, 0.7)
+        notify = ring.notify
+        wakes = 0
+
+        def replace_on_wake():
+            nonlocal wakes
+            wakes += 1
+            if wakes == 1:
+                # A newer JPEG arrived before the grace wakeup was processed.
+                ring.push(replacement)
+            notify()
+
+        monkeypatch.setattr(ring, "notify", replace_on_wake)
+        assert await ring.wait_next_after(0, 0.5, 1, 0.5) is replacement
+        assert wakes == 1
 
     asyncio.run(run())

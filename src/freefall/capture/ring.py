@@ -140,7 +140,7 @@ class FrameRing:
             nonlocal grace
             if f is not self._frames[-1] or f.seq <= seq or not shows_after(f, t, client_t):
                 return False
-            if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
+            if client_t is None or _finite_time(f.meta.get("captured")) is not None or f.meta.get("meta_received"):
                 return True
             if self._saw_meta:
                 return False

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from ..brain.loop import RunResult
 from ..clock import ActionTiming
 from ..tasks.routines import Routine, RoutineError
@@ -93,30 +95,43 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
         if why is not None:
             return RunResult("error", error=f"the app stopped sending the screen: {why}")
         frame = brain.ring.newest()
-        if previous_seq is not None:
-            frame = await session.ring.wait_next_after(
-                previous_seq, posted_t, brain.cfg.app_response_timeout_s, client_t
-            )
+        if previous_seq is None:
+            if not frame or not brain.elements or step.action == "plan":
+                return None
+            table = await brain.elements.wait_for(frame.seq, frame.width, frame.height)
             if _stopped(session, brain):
                 return RunResult("stopped")
-            if frame is None:
-                # A planner would start on the same unverified screen.
-                return RunResult("stopped", "No fresh screen arrived after the routine action")
-            if session.frame_hold(frame) is not None:
-                return RunResult("stopped", "The app stopped sending the screen before the next routine step")
-        if not frame or not brain.elements or step.action == "plan":
-            return None
-        table = await brain.elements.wait_for(frame.seq, frame.width, frame.height)
-        if _stopped(session, brain):
-            return RunResult("stopped")
-        if previous_seq is not None:
-            # Metadata can arrive while AX is pending, and the table may be for
-            # a replacement frame. Recheck the newest observation without waiting again.
-            frame = await session.ring.wait_next_after(previous_seq, posted_t, 0, client_t, accepted=frame)
-            if frame is None or session.frame_hold(frame) is not None:
-                return RunResult("stopped", "No fresh screen was available for the next routine step")
-        else:
             frame = brain.ring.newest()
+        else:
+            # One budget covers the screen, its AX table and any replacements.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + brain.cfg.app_response_timeout_s
+            accepted = table = None
+            while True:
+                frame = await brain.ring.wait_next_after(
+                    previous_seq, posted_t, max(0, deadline - loop.time()), client_t, accepted=accepted
+                )
+                if _stopped(session, brain):
+                    return RunResult("stopped")
+                if frame is None:
+                    # A planner would start on the same unverified screen.
+                    return RunResult("stopped", "No fresh screen arrived after the routine action")
+                hold = session.frame_hold(frame)
+                if hold is not None:
+                    return RunResult("error", error=f"the app stopped sending the screen: {hold[0]}")
+                if not brain.elements or step.action == "plan":
+                    return None
+                # Recheck after every AX wait, including metadata that arrived
+                # in place. A newer table may already match the replacement.
+                if accepted is not None and (frame is accepted or (table and table.frame_seq == frame.seq)):
+                    break
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return None  # verified screen, no time left for a matching table
+                accepted = frame
+                table = await brain.elements.wait_for(frame.seq, frame.width, frame.height, min(0.3, remaining))
+                if _stopped(session, brain):
+                    return RunResult("stopped")
         if not table or not frame or table.frame_seq != frame.seq or not table.fits(frame.width, frame.height):
             return None
         cmd = step.resolve(table, routine.request)
