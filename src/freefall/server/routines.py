@@ -79,6 +79,9 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
     brain.task = routine.request
     if not await brain.ring.wait_first():
         return RunResult("error", error="No screen frame for this routine")
+    previous_seq = None
+    posted_t = 0.0
+    client_t = None
     for index, step in enumerate(routine.steps, 1):
         if _stopped(session, brain):
             return RunResult("stopped")
@@ -90,12 +93,30 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
         if why is not None:
             return RunResult("error", error=f"the app stopped sending the screen: {why}")
         frame = brain.ring.newest()
+        if previous_seq is not None:
+            frame = await session.ring.wait_next_after(
+                previous_seq, posted_t, brain.cfg.app_response_timeout_s, client_t
+            )
+            if _stopped(session, brain):
+                return RunResult("stopped")
+            if frame is None:
+                # A planner would start on the same unverified screen.
+                return RunResult("stopped", "No fresh screen arrived after the routine action")
+            if session.frame_hold(frame) is not None:
+                return RunResult("stopped", "The app stopped sending the screen before the next routine step")
         if not frame or not brain.elements or step.action == "plan":
             return None
         table = await brain.elements.wait_for(frame.seq, frame.width, frame.height)
         if _stopped(session, brain):
             return RunResult("stopped")
-        frame = brain.ring.newest()
+        if previous_seq is not None:
+            # Metadata can arrive while AX is pending, and the table may be for
+            # a replacement frame. Recheck the newest observation without waiting again.
+            frame = await session.ring.wait_next_after(previous_seq, posted_t, 0, client_t, accepted=frame)
+            if frame is None or session.frame_hold(frame) is not None:
+                return RunResult("stopped", "No fresh screen was available for the next routine step")
+        else:
+            frame = brain.ring.newest()
         if not table or not frame or table.frame_seq != frame.seq or not table.fits(frame.width, frame.height):
             return None
         cmd = step.resolve(table, routine.request)
@@ -124,9 +145,9 @@ async def _replay(brain, routine: Routine) -> RunResult | None:
                 return None
             return RunResult("stopped", "routine action failed")
         if index < len(routine.steps) and not brain.cfg.dry_run:
-            # A changed or unchanged table must correspond to a subsequent frame.
-            if not await brain.ring.wait_for(lambda f, seq=frame.seq: f.seq > seq, brain.cfg.app_response_timeout_s):
-                return RunResult("stopped") if _stopped(session, brain) else None
+            previous_seq = frame.seq
+            posted_t = timing.dispatched_t
+            client_t = brain._last_dispatch_client_t
     if _stopped(session, brain):
         return RunResult("stopped")  # after the last step: never reported as done
     result = RunResult("done", "Routine finished", commands=len(routine.steps), timings=brain.timings)
